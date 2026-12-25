@@ -148,6 +148,14 @@ emaldo override --range 17:00-20:00=discharge-low   # dl: discharge > low marker
 emaldo override --range 17:00-20:00=discharge-high  # dh: discharge > high marker %
 emaldo override --range 14:00-15:00=clear           # x:  remove override
 
+# Overrides add up: each command keeps the overrides already on the device
+# and changes only the slots it names (several ranges per command are fine)
+emaldo override --range 01:00-05:00=charge-low
+emaldo override --range 17:00-20:00=discharge-high  # 01:00-05:00 is kept
+
+# Send only these overrides, clearing any existing ones
+emaldo override --replace --range 01:00-05:00=charge-low
+
 # Override with custom markers
 emaldo override --markers 21 73 --range 01:00-05:00=cl
 
@@ -244,6 +252,8 @@ print(f"Markers: low={state['low_marker']}% high={state['high_marker']}%")
 print(f"Slots: {len(state['slots'])} values")
 
 # Set override: charge-low from 01:00 to 05:00
+# Note: set_override() replaces the whole 96-slot table. To keep existing
+# overrides, start from state["slots"] instead of an empty table.
 from emaldo.const import SLOT_NO_OVERRIDE, encode_override_action
 slot_values = bytearray([SLOT_NO_OVERRIDE] * 96)
 for slot in range(4, 20):  # slots 4-19 = 01:00-05:00

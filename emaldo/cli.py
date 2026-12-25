@@ -1351,19 +1351,45 @@ def cmd_override(args):
             print("Error: markers must be 0-100", file=sys.stderr)
             sys.exit(1)
         print(f"Using markers: low={marker_low}% high={marker_high}%")
-    elif not args.reset:
-        # Read current markers from device
-        try:
-            e2e_state = client.get_overrides(home_id, device_id, model, log=e2e_log)
-            if e2e_state:
-                marker_high = e2e_state["high_marker"]
-                marker_low = e2e_state["low_marker"]
-                print(f"Current markers: low={marker_low}% high={marker_high}%")
-        except Exception:
-            print(f"  Using default markers: low={marker_low}% high={marker_high}%")
 
-    # Build 96-byte slot array
+    # Read the device's current state: its markers (unless --markers gave
+    # them) and its override table, which new overrides are merged into.
+    have_markers = bool(getattr(args, "markers", None))
+    replace = bool(getattr(args, "replace", False))
+    current_state = None
+    if not args.reset and not (have_markers and replace):
+        try:
+            current_state = client.get_overrides(home_id, device_id, model, log=e2e_log)
+        except Exception:
+            current_state = None
+        if not have_markers:
+            if current_state:
+                marker_high = current_state["high_marker"]
+                marker_low = current_state["low_marker"]
+                print(f"Current markers: low={marker_low}% high={marker_high}%")
+            else:
+                print(f"  Using default markers: low={marker_low}% high={marker_high}%")
+
+    # Build 96-byte slot array. The device stores one table and every write
+    # replaces all of it, so start from what is there now and change only
+    # the slots named on the command line. --replace starts from empty.
     slot_values = bytearray([SLOT_NO_OVERRIDE] * 96)
+    kept = 0
+    if not args.reset and not replace and (args.range or args.slots):
+        current_slots = current_state.get("slots") if current_state else None
+        if not current_slots or len(current_slots) != 96:
+            print(
+                "Error: Could not read the current overrides, so they cannot be "
+                "kept. Nothing was sent.\n"
+                "       Try again, or use --replace to send only the new overrides "
+                "(this clears the existing ones).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        slot_values = bytearray(int(v) & 0xFF for v in current_slots)
+        kept = sum(1 for v in slot_values if v != SLOT_NO_OVERRIDE)
+        if kept:
+            print(f"Keeping {kept} existing override slot(s); new ones are added on top.")
 
     if args.reset:
         print("Resetting all overrides (all slots → follow base schedule)")
@@ -1415,6 +1441,7 @@ def cmd_override(args):
         print("Options:")
         print("  --markers LOW HIGH  - Set battery markers (default 20 72)")
         print("  --range HH:MM-HH:MM=ACTION  - Override a time range")
+        print("  --replace           - Send only these overrides (clears existing ones)")
         print("  --reset             - Clear all overrides")
         print("  --show              - Show current schedule + overrides")
         print("  --dry-run           - Preview without sending")
@@ -1424,6 +1451,7 @@ def cmd_override(args):
         print("  override --range 17:00-20:00=discharge-high")
         print("  override --range 21:00-22:00=idle")
         print("  override --markers 21 73 --range 01:00-05:00=cl")
+        print("  override --replace --range 01:00-05:00=cl")
         print("  override --reset")
         print("  override --show")
         sys.exit(0)
@@ -1445,6 +1473,8 @@ def cmd_override(args):
             day_label = "today" if idx >= now_slot else "tomorrow"
             desc = decode_slot_action(val, marker_low, marker_high)
             print(f"  Slot {idx:2d} ({h:02d}:{m:02d} {day_label}): {desc}")
+    elif kept:
+        print("All overrides cleared (every slot follows the base schedule).")
     elif not args.reset:
         print("No overrides to send.")
         return
@@ -1974,6 +2004,9 @@ Examples:
                             help="Overrides: HH:MM=action (charge/idle/clear)")
     p_override.add_argument("--show", action="store_true", help="Show current schedule")
     p_override.add_argument("--reset", action="store_true", help="Clear all overrides")
+    p_override.add_argument("--replace", action="store_true",
+                            help="Send only the given overrides, clearing existing ones "
+                                 "(default: keep existing overrides and add to them)")
     p_override.add_argument("--range", nargs="+", metavar="HH:MM-HH:MM=ACTION",
                             help="Override a time range")
     p_override.add_argument("--markers", nargs=2, type=int, metavar=("LOW", "HIGH"),

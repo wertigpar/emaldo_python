@@ -25,6 +25,7 @@ from .const import (
     DEFAULT_MARKER_LOW,
     SLOT_NO_OVERRIDE,
     get_app_id,
+    valid_marker_pair,
 )
 from .exceptions import EmaldoE2EError, EmaldoE2ESessionExpired
 
@@ -118,6 +119,11 @@ def build_override_payload(
     """
     n_slots = len(slot_values)
     assert n_slots in (96, 192)
+    # Defense-in-depth: mirrors parse_override_state so an invalid marker pair
+    # can never reach the wire as a *write* (#72).
+    assert valid_marker_pair(low_marker, high_marker), (
+        f"invalid marker pair low={low_marker} high={high_marker}"
+    )
     enable_byte = 0x01 if battery_range_override else 0x00
     return bytes([high_marker, low_marker, enable_byte, n_slots]) + slot_values
 
@@ -646,12 +652,14 @@ def parse_override_state(payload: bytes) -> dict | None:
         return None
     if len(payload) < 9 + n_slots:
         return None
-    # Markers are battery percentages (0-100). A corrupt/garbage byte here
-    # (seen historically during 21204 reconnect recovery) would otherwise be
-    # exposed as a >100 number entity and break apply_bulk_schedule, which
-    # validates 0-100 (#45). Treat an out-of-range marker as a corrupt frame
-    # and reject the whole read so the coordinator keeps the last good values.
-    if payload[0] > 100 or payload[1] > 100:
+    # Markers are battery percentages (0-100) with high >= low. A corrupt or
+    # garbage frame (seen historically during 21204 reconnect recovery) would
+    # otherwise be exposed as a >100 number entity and break apply_bulk_schedule,
+    # which validates 0-100 (#45); worse, in-range-but-illogical pairs (e.g.
+    # low=13/high=8) were echoed back verbatim into the next write, silently
+    # rewriting the battery reserve range (#72). Reject the whole read so the
+    # coordinator keeps the last good values.
+    if not valid_marker_pair(payload[1], payload[0]):
         return None
     return {
         "high_marker": payload[0],
@@ -1180,6 +1188,140 @@ def _is_power_flow_payload(payload: bytes) -> bool:
     if len(payload) < 16 or len(payload) > 24:
         return False
     return _has_reasonable_power_flow_values(payload)
+
+
+# ---------------------------------------------------------------------------
+# 0x49 clustering iostate (#77: parallel homes)
+# ---------------------------------------------------------------------------
+
+CLUSTERING_IO_STATE_CMD = 0x49
+CLUSTERING_IO_STATE_MIN_LEN = 73
+
+
+def _is_clustering_io_state_payload(payload: bytes) -> bool:
+    """Validate a decrypted 0x49 ``get_clustering_iostate`` payload.
+
+    Frames are at least 73 bytes of little-endian 32-bit whole-watt values,
+    so the 16-bit reasonability guard used for 0x30 does not apply.  Only the
+    length and the two boolean flags are checked, which is enough to keep the
+    decrypt search from accepting unrelated relay frames.
+    """
+    if len(payload) < CLUSTERING_IO_STATE_MIN_LEN:
+        return False
+    if payload[0] not in (0, 1):
+        return False
+    if payload[39] not in (0, 1):
+        return False
+    return True
+
+
+def parse_clustering_io_state(payload: bytes) -> dict | None:
+    """Parse a 0x49 clustering iostate payload (parallel homes only).
+
+    On a parallel home the official app reads realtime battery/solar from the
+    master via ``get_clustering_iostate`` (0x49) instead of 0x30.  Layout is
+    little-endian, whole watts for powers:
+
+    ======  ====  =========================  ==============================
+    Offset  Size  Field                      Description
+    ======  ====  =========================  ==============================
+    0       1     bsensor_plugged_in         external meter present
+    1-4     4     bsensor_power_indoor       meter indoor power
+    5-8     4     bsensor_power_outdoor      meter outdoor power
+    9-10    2     soc                        state of charge (%)
+    11-14   4     battery_charging_power     battery charging power
+    15-18   4     battery_discharging_power  battery discharging power
+    19-22   4     mppt_generating_power      PV generation
+    23-26   4     ev_charging_power          EV charging power
+    27-30   4     ev_discharging_power       EV discharging power
+    31-34   4     keepon_load                base load
+    35-38   4     addition_load              additional load
+    39      1     thirdparty_pv_enabled      third-party PV flag
+    40-43   4     dual_power_output          dual power output
+    44-47   4     dual_power_input           dual power input
+    48-51   4     inverter_to_grid_power     inverter -> grid
+    52-55   4     grid_to_inverter_power     grid -> inverter
+    56-59   4     balancing_input_power      balancing input
+    60-63   4     balancing_output_power     balancing output
+    64-65   2     remain_time                remaining time
+    66-67   2     charge_time                charge time
+    68-71   4     balance                    balance value
+    72      1     ev_status                  EV status
+    73      1     on_grid                    on-grid flag (optional)
+    ======  ====  =========================  ==============================
+
+    Returns *None* for payloads shorter than :data:`CLUSTERING_IO_STATE_MIN_LEN`.
+    """
+    if not payload or len(payload) < CLUSTERING_IO_STATE_MIN_LEN:
+        return None
+
+    def _i32(off: int) -> int:
+        return struct.unpack_from("<i", payload, off)[0]
+
+    return {
+        "bsensor_plugged_in": payload[0] == 1,
+        "bsensor_power_indoor": _i32(1),
+        "bsensor_power_outdoor": _i32(5),
+        "soc": struct.unpack_from("<H", payload, 9)[0],
+        "battery_charging_power": _i32(11),
+        "battery_discharging_power": _i32(15),
+        "mppt_generating_power": _i32(19),
+        "ev_charging_power": _i32(23),
+        "ev_discharging_power": _i32(27),
+        "keepon_load": _i32(31),
+        "addition_load": _i32(35),
+        "thirdparty_pv_enabled": payload[39] == 1,
+        "dual_power_output": _i32(40),
+        "dual_power_input": _i32(44),
+        "inverter_to_grid_power": _i32(48),
+        "grid_to_inverter_power": _i32(52),
+        "balancing_input_power": _i32(56),
+        "balancing_output_power": _i32(60),
+        "remain_time": struct.unpack_from("<H", payload, 64)[0],
+        "charge_time": struct.unpack_from("<H", payload, 66)[0],
+        "balance": _i32(68),
+        "ev_status": payload[72],
+        "on_grid": (payload[73] == 1) if len(payload) > 73 else True,
+    }
+
+
+def clustering_io_state_to_power_flow(state: dict | None) -> dict | None:
+    """Map a parsed 0x49 state onto 0x30-compatible power-flow keys.
+
+    Sign convention is identical to :func:`parse_power_flow` and to the HA
+    sensors: battery positive = discharging, grid positive = importing, solar
+    positive.
+
+    Unlike ``0x30`` (hectowatts), the ``0x49`` clustering frame carries whole
+    watts, so the values are passed through unscaled (#77: dividing by 100 made
+    a 2.9 kW discharge read as 29 W).
+    """
+    if not state:
+        return None
+
+    battery = state["battery_discharging_power"] - state["battery_charging_power"]
+    if state.get("bsensor_plugged_in"):
+        indoor = state.get("bsensor_power_indoor") or 0
+        outdoor = state.get("bsensor_power_outdoor") or 0
+        grid = indoor - outdoor
+        # A plugged-in meter that reports 0 W / 0 W is not evidence of a 0 W
+        # grid exchange (observed on a live parallel home while discharging,
+        # #77): mark the value unusable so the caller keeps the 0x30 reading.
+        grid_measured = bool(indoor or outdoor)
+    else:
+        grid = state["grid_to_inverter_power"] - state["inverter_to_grid_power"]
+        grid_measured = True
+
+    return {
+        "battery_w": int(battery),
+        "solar_w": int(state["mppt_generating_power"]),
+        "grid_w": int(grid),
+        "grid_measured": grid_measured,
+        "soc": state["soc"],
+        "grid_valid": bool(state.get("on_grid")),
+        "bsensor_valid": bool(state.get("bsensor_plugged_in")),
+        "thirdparty_pv_on": bool(state.get("thirdparty_pv_enabled")),
+    }
 
 
 def parse_power_flow(payload: bytes) -> dict | None:
@@ -4024,6 +4166,96 @@ class PersistentE2ESession:
                 reconnect_on_expiry=False, creds=target_creds
             )
 
+    def read_clustering_io_state(self) -> dict | None:
+        """Read the master-only 0x49 clustering iostate (#77 parallel homes).
+
+        Returns the parsed state dict, or *None* when the frame is unavailable
+        (no session, stream reconnecting, timeout, 21204, unparseable).
+        Never re-handshakes: the primary 0x30 read owns session recovery.
+        """
+        if self._sock is None or self._closed:
+            raise EmaldoE2EError("Session is not connected")
+        return self._read_clustering_io_state_locked()
+
+    def _read_clustering_io_state_locked(self) -> dict | None:
+        """0x49 probe body.  Mirrors the accessory-probe guard rails."""
+        if self._stream_needs_reconnect:
+            return None
+        not_before = self._stream_reconnect_not_before
+        if not_before is not None and time.perf_counter() < not_before:
+            return None
+
+        with self._lock:
+            if self._sock is None or self._closed:
+                return None
+            prev_timeout = self._sock.gettimeout()
+            self._sock.settimeout(min(self._timeout, 1.5))
+            try:
+                pkt = build_subscription_packet(
+                    self._creds,
+                    CLUSTERING_IO_STATE_CMD,
+                    self._session_nonce,
+                    payload=bytes([0x01]),
+                )
+                resp = self._send_raw(pkt, "ClusteringIOState(0x49)")
+                if resp is None:
+                    return None
+                if self._log:
+                    self._log(
+                        f"ClusteringIOState(0x49) raw ({len(resp)}B): "
+                        f"{resp[:160].hex()}"
+                    )
+                if self._is_session_expired(resp):
+                    return None
+                decrypted = self._decrypt_clustering_io_state(resp)
+                if decrypted is None:
+                    try:
+                        resp2, _ = self._sock.recvfrom(4096)
+                    except socket.timeout:
+                        return None
+                    if self._is_session_expired(resp2):
+                        return None
+                    decrypted = self._decrypt_clustering_io_state(resp2)
+                if decrypted is None:
+                    return None
+                if self._log:
+                    # Plaintext hex lets a user log calibrate the field offsets
+                    # and scales against the app (#77); the encrypted envelope
+                    # above is not enough for that.
+                    self._log(
+                        f"ClusteringIOState(0x49) payload ({len(decrypted)}B): "
+                        f"{decrypted[:96].hex()}"
+                    )
+                return parse_clustering_io_state(decrypted)
+            finally:
+                try:
+                    self._sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def _decrypt_clustering_io_state(self, resp: bytes) -> bytes | None:
+        """Decrypt a 0x49 response with the session key, then home secret."""
+        keys: list[str] = []
+        if self._creds:
+            for key_name in ("chat_secret", "home_chat_secret"):
+                value = self._creds.get(key_name)
+                if value and value not in keys:
+                    keys.append(value)
+        for key in keys:
+            try:
+                decrypted = decrypt_response(
+                    resp,
+                    key,
+                    payload_validator=_is_clustering_io_state_payload,
+                    fallback_ivs=[self._session_nonce.encode()],
+                    silent=True,
+                )
+            except Exception:  # noqa: BLE001 - best-effort parse
+                continue
+            if decrypted is not None:
+                return decrypted
+        return None
+
     def _read_power_flow_locked(
         self, *, reconnect_on_expiry: bool, creds: dict | None = None
     ) -> dict | None:
@@ -5521,6 +5753,93 @@ class PersistentE2ESession:
                     return result
 
             return None
+
+    def read_peak_shaving(self) -> dict | None:
+        """Read peak-shaving config (0x5B) + schedule (0x5C) over the existing
+        session.
+
+        Returns a dict with ``config`` (from ``parse_peak_shaving_config``:
+        ``enabled``, ``peak_reserve_pct``, ``ups_reserve_pct``, ``redundancy``)
+        and ``schedule`` (from ``parse_peak_shaving_schedule``:
+        ``schedule_id``, ``all_day``, ``start_time``, ``end_time``,
+        ``repeat_days``, ``min_peak_power_w``, ``created_ts``); either value is
+        *None* on timeout / parse failure.
+        """
+        with self._lock:
+            if self._sock is None or self._closed:
+                raise EmaldoE2EError("Session is not connected")
+
+            config = None
+            req_pkt = build_subscription_packet(
+                self._creds, 0x5B, self._session_nonce,
+            )
+            resp = self._send_raw(req_pkt, "GetPeakShavingConfig(0x5B)")
+            if resp is not None and not self._is_session_expired(resp):
+                try:
+                    decrypted = decrypt_response(
+                        resp, self._creds["chat_secret"],
+                        payload_validator=lambda b: len(b) >= 20,
+                        silent=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    decrypted = None
+                config = parse_peak_shaving_config(decrypted)
+                if config is None:
+                    for _ in range(5):
+                        try:
+                            more_resp, _ = self._sock.recvfrom(4096)
+                        except socket.timeout:
+                            break
+                        if self._is_session_expired(more_resp):
+                            break
+                        try:
+                            decrypted = decrypt_response(
+                                more_resp, self._creds["chat_secret"],
+                                payload_validator=lambda b: len(b) >= 20,
+                                silent=True,
+                            )
+                        except Exception:  # noqa: BLE001
+                            continue
+                        config = parse_peak_shaving_config(decrypted)
+                        if config is not None:
+                            break
+
+            schedule = None
+            req_pkt = build_subscription_packet(
+                self._creds, 0x5C, self._session_nonce,
+            )
+            resp = self._send_raw(req_pkt, "GetPeakShavingSchedule(0x5C)")
+            if resp is not None and not self._is_session_expired(resp):
+                try:
+                    decrypted = decrypt_response(
+                        resp, self._creds["chat_secret"],
+                        payload_validator=lambda b: len(b) >= 28,
+                        silent=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    decrypted = None
+                schedule = parse_peak_shaving_schedule(decrypted)
+                if schedule is None:
+                    for _ in range(5):
+                        try:
+                            more_resp, _ = self._sock.recvfrom(4096)
+                        except socket.timeout:
+                            break
+                        if self._is_session_expired(more_resp):
+                            break
+                        try:
+                            decrypted = decrypt_response(
+                                more_resp, self._creds["chat_secret"],
+                                payload_validator=lambda b: len(b) >= 28,
+                                silent=True,
+                            )
+                        except Exception:  # noqa: BLE001
+                            continue
+                        schedule = parse_peak_shaving_schedule(decrypted)
+                        if schedule is not None:
+                            break
+
+            return {"config": config, "schedule": schedule}
 
     def read_battery_info(self) -> list[dict]:
         """Read per-module battery info (type 0x06) over the existing session.

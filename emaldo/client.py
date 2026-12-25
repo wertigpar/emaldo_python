@@ -16,6 +16,7 @@ Usage::
 
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -36,6 +37,8 @@ from .const import (
     DEFAULT_MARKER_LOW,
     DP_ENDPOINTS,
     DP_HOST,
+    RESOURCE_JWE_KID,
+    RESOURCE_JWE_PUBLIC_KEY_B64,
     SLOT_NO_OVERRIDE,
     get_app_id,
     get_app_secret,
@@ -54,8 +57,11 @@ from .exceptions import (
     EmaldoE2EDecryptError,
     EmaldoE2EProtocolError,
     EmaldoE2ESessionExpired,
+    EmaldoUndecodableReply,
 )
 from . import e2e as _e2e
+from . import jwe as _jwe
+from . import uac as _uac
 
 
 def _short_error(exc: Exception) -> str:
@@ -92,6 +98,47 @@ class E2ECredentialCacheEntry:
 MIN_DEVICE_ROTATION_INTERVAL = 90.0
 
 
+# TTL for the cached master-BMT lookup and the home-level dual-power probe.
+# The client instance is shared by every device of a home, so these caches
+# collapse N per-device polls into one request per home per TTL.
+MASTER_BMT_CACHE_TTL = 300.0
+HOME_DUAL_POWER_CACHE_TTL = 300.0
+
+
+def _is_no_master_error(err: Exception) -> bool:
+    """Return True when the backend answered "this home has no master unit".
+
+    The master-BMT endpoint reports a domain-level error for homes that have
+    no master assigned: status -86 with a message naming ``masterBmtId is
+    null``. That is a valid answer, not a transport failure, and must not be
+    surfaced as an error.
+    """
+    if not isinstance(err, EmaldoAPIError):
+        return False
+    msg = str(err).lower()
+    return "masterbmtid" in msg and "null" in msg
+
+
+# Per-unit daily-stats paths -> home-aggregated master equivalents. The app
+# (r60.a / BmtDevice.g) switches to ``/bmt/master/stats/...`` for the master
+# unit of a multi-unit home; the request body (home_id/id/model) is unchanged.
+_MASTER_STATS_PATHS: dict[str, str] = {
+    "/bmt/stats/load/usage-v2/day/": "/bmt/master/stats/usage/day/",
+    "/bmt/stats/battery-v2/day/": "/bmt/master/stats/battery/day/",
+    "/bmt/stats/mppt-v2/day/": "/bmt/master/stats/mppt/day/",
+    "/bmt/stats/grid/day/": "/bmt/master/stats/grid/day/",
+    "/bmt/stats/battery/power-level/day/": (
+        "/bmt/master/stats/battery/power-level/day/"
+    ),
+    "/bmt/stats/revenue-v2/day/": "/bmt/master/stats/revenue/day/",
+}
+
+
+def _stats_path(path: str, master: bool) -> str:
+    """Return *path*, or its home-aggregated master variant when *master*."""
+    return _MASTER_STATS_PATHS.get(path, path) if master else path
+
+
 class EmaldoClient:
     """Client for the Emaldo battery system API.
 
@@ -118,8 +165,13 @@ class EmaldoClient:
         app_secret: str | bytes | None = None,
         app_version: str = None,
         storm_state_provider: Callable[[str], Any] | None = None,
+        on_session_change: Callable[[dict], None] | None = None,
     ):
         self._session: dict = session or {}
+        # UAC token refresh is serialised across threads (one shared client
+        # serves every coordinator/executor worker); refresh tokens rotate.
+        self._uac_lock = threading.RLock()
+        self._on_session_change = on_session_change
         self._app_id = app_id if app_id is not None else get_app_id()
         resolved_secret = app_secret if app_secret is not None else get_app_secret()
         self._app_secret = (
@@ -129,8 +181,21 @@ class EmaldoClient:
         )
         self._app_version = app_version if app_version is not None else get_default_app_version()
         self._http = requests.Session()
+        self._http_closed = False
         self._storm_state_provider = storm_state_provider
         self._device_rotation_last_attempt: dict[str, float] = {}
+        # Per-home caches for the master-BMT lookup and the home-level
+        # dual-power probe. Value is (expiry_monotonic, payload).
+        # (expiry_monotonic, payload_or_None, status)
+        self._master_bmt_cache: dict[str, tuple[float, dict | None, str]] = {}
+        self._home_dual_power_cache: dict[str, tuple[float, bool]] = {}
+        # Per-home outcome of the last master-BMT lookup. Values:
+        #   "pending"  - not looked up yet
+        #   "ok"       - the backend reported a master unit
+        #   "no_master" - the backend answered that this home has no master
+        #   "failed"   - the lookup could not be completed
+        self._master_bmt_status: dict[str, str] = {}
+        self._master_bmt_error: dict[str, str | None] = {}
         # Retry only on transient HTTP errors (502/503/504), not on
         # read timeouts or connection failures — those block the executor
         # thread for up to total*timeout seconds if retried.
@@ -224,13 +289,98 @@ class EmaldoClient:
         still-valid secret. The backend rotation throttle
         (``_home_refresh_last_attempt`` / ``_home_refresh_suppress_logged``)
         is also kept so a backend-wide storm cannot churn home rotations.
+
+        UAC (OAuth) sessions keep the rotating ``uac_refresh_token``: it is
+        the seed for a headless re-auth, and an invalidated access token is
+        renewed from it on the next request.
         """
+        if self._session.get("uac_refresh_token"):
+            self._session = {
+                key: self._session[key]
+                for key in (
+                    "auth_mode",
+                    "uac_refresh_token",
+                    "email",
+                    "phone",
+                    "user_id",
+                )
+                if key in self._session
+            }
+            self._session.pop("uac_access_token", None)
+            self._session.pop("uac_expires_at", None)
+            self._session.pop("token", None)
+            return
         self._session = {}
+
+    @staticmethod
+    def _force_legacy() -> bool:
+        """Whether ``EMALDO_FORCE_LEGACY`` asks for the legacy login only."""
+        return os.environ.get("EMALDO_FORCE_LEGACY", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
 
     @property
     def is_authenticated(self) -> bool:
-        """Whether we have a valid token."""
-        return bool(self._session.get("token"))
+        """Whether we have a valid token (legacy token or UAC refresh token).
+
+        With ``EMALDO_FORCE_LEGACY`` set, a stored UAC session does not
+        count, so the caller logs in again and lands on the legacy login.
+        """
+        if self._force_legacy():
+            return bool(self._session.get("token"))
+        return bool(
+            self._session.get("token")
+            or self._session.get("uac_refresh_token")
+            or self._session.get("uac_access_token")
+        )
+
+    def _notify_session_change(self) -> None:
+        """Persist the session through the injected callback, never raising."""
+        callback = self._on_session_change
+        if callback is None:
+            return
+        try:
+            callback(dict(self._session))
+        except Exception as err:  # noqa: BLE001 - persistence is best-effort
+            _LOGGER.warning("Session persistence callback failed: %s", err)
+
+    def get_app_tuple(self) -> tuple[str, str | bytes, str]:
+        """Return this client's app identity ``(app_id, app_secret, app_version)``.
+
+        The instance always stores ``_app_secret`` as bytes (``__init__``
+        encodes a str for the crypto paths), but the str form is what the
+        module-global ``set_params`` / ``get_app_secret`` pair expects, so a
+        utf-8 secret is decoded back here. A secret supplied as raw bytes and
+        not decodable as utf-8 is returned unchanged as bytes.
+        """
+        secret: str | bytes = self._app_secret
+        if isinstance(secret, bytes):
+            try:
+                secret = secret.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+        return (self._app_id, secret, self._app_version)
+
+    def close(self) -> None:
+        """Close the HTTP session and release its urllib3 connection pool.
+
+        Idempotent — the first call closes the pool, every later call is a
+        no-op. The client may still be *used* afterwards: a closed
+        ``requests.Session`` transparently reopens its adapters, so the only
+        reason to call this is to stop leaking the pool while the client is
+        being discarded (see ``SharedEmaldoClient.reset`` / release). This is
+        not a logout — call :meth:`invalidate_auth` to drop the token while
+        keeping the E2E credential caches.
+        """
+        if getattr(self, "_http_closed", False):
+            return
+        self._http_closed = True
+        try:
+            self._http.close()
+        except Exception:  # noqa: BLE001 - close must never raise at teardown
+            pass
 
     # ------------------------------------------------------------------
     # Low-level API
@@ -242,6 +392,177 @@ class EmaldoClient:
             if path.startswith(prefix):
                 return f"https://{DP_HOST}", DP_HOST
         return f"https://{API_HOST}", API_HOST
+
+    def _uac_api_request(
+        self,
+        url: str,
+        host: str,
+        path: str,
+        json_data: dict | None,
+    ) -> dict:
+        """POST one resource request in UAC mode (gm=6 + JWE + Bearer).
+
+        Request body: form ``gm=6&json=<JWE>``; the JWE plaintext is the usual
+        JSON payload (with ``gmtime``) plus ``resp_key`` (base64url of the
+        per-request CEK). The reply's ``Result`` is a JWE encrypted under that
+        CEK. Mirrors app 3.0.1 ``OAuthApi`` + ``ww8`` + ``sr6`` + ``vb4``.
+        """
+        for attempt in range(2):
+            access = self._session.get("uac_access_token")
+            expires_at = self._session.get("uac_expires_at") or 0
+            if not access or expires_at - time.time() <= 30:
+                access = self._uac_refresh()["access_token"]
+
+            payload: dict[str, Any] = dict(json_data or {})
+            payload["gmtime"] = make_gmtime()
+            resp_key = _jwe.response_key()
+            payload["resp_key"] = _jwe.b64url_encode(resp_key)
+            try:
+                token = _jwe.encrypt_request(
+                    json.dumps(payload, separators=(",", ":")),
+                    kid=RESOURCE_JWE_KID,
+                    public_key_b64=RESOURCE_JWE_PUBLIC_KEY_B64,
+                    resp_key=resp_key,
+                )
+            except Exception as exc:  # noqa: BLE001 - crypto failure is fatal
+                raise EmaldoAPIError(
+                    f"Resource payload encryption failed: {exc}"
+                ) from exc
+
+            try:
+                resp = self._http.post(
+                    url,
+                    data={"gm": "6", "json": token},
+                    headers={"Authorization": f"Bearer {access}"},
+                    timeout=30,
+                )
+            except requests.exceptions.ConnectionError as exc:
+                raise EmaldoConnectionError(
+                    f"Connection failed: {host}{path} — {_short_error(exc)}"
+                ) from exc
+            except requests.exceptions.Timeout as exc:
+                raise EmaldoConnectionError(
+                    f"Request timed out: {host}{path}"
+                ) from exc
+            except requests.exceptions.RequestException as exc:
+                raise EmaldoConnectionError(
+                    f"Request failed: {host}{path} — {_short_error(exc)}"
+                ) from exc
+
+            if resp.status_code == 401:
+                if attempt == 0:
+                    try:
+                        self._uac_refresh(force=True)
+                    except EmaldoAuthError:
+                        raise
+                    continue
+                raise EmaldoAuthError("UAC access token rejected (HTTP 401)")
+            if resp.status_code >= 500:
+                raise EmaldoConnectionError(
+                    f"Server error {resp.status_code}: {host}{path}"
+                )
+            resp.raise_for_status()
+            try:
+                resp_json = resp.json()
+            except ValueError as exc:
+                raise EmaldoAPIError(
+                    f"Non-JSON response from {host}{path}"
+                ) from exc
+
+            status = resp_json.get("Status", 0)
+            if status == -12:
+                if attempt == 0:
+                    self._uac_refresh(force=True)
+                    continue
+                raise EmaldoAuthError("Session expired. Call login() again.")
+            if status != 1:
+                raise EmaldoAPIError(
+                    f"API error (status={status}): "
+                    f"{resp_json.get('ErrorMessage', 'Unknown error')}",
+                    status=status,
+                    response=resp_json,
+                )
+
+            result = resp_json.get("Result", "")
+            if result and isinstance(result, str):
+                resp_json["Result"] = self._decode_uac_result(
+                    result, resp_key, host, path
+                )
+            return resp_json
+
+        raise EmaldoAuthError("UAC authentication failed after refresh retry")
+
+    def _decode_uac_result(
+        self, result: str, resp_key: bytes, host: str, path: str
+    ) -> Any:
+        """Decode the ``Result`` of a gm=6 reply, or raise.
+
+        The reply is normally a JWE under the per-request key. A live
+        two-unit home got replies that are not a compact JWE at all (#88), so
+        the two other shapes the backend is known to use are tried as well:
+        plain JSON and the gm=1 encoding under the app secret.
+
+        A reply that none of them decodes raises instead of being handed on
+        as an error string: callers index the result as a dict, and the
+        string took out the schedule, the master lookup and the E2E login
+        with ``'str' object has no attribute 'get'``.
+        """
+        try:
+            return json.loads(_jwe.decrypt_response(result, resp_key))
+        except Exception as exc:  # noqa: BLE001
+            jwe_error = exc
+
+        decoded_as = None
+        value: Any = None
+        try:
+            value = json.loads(result)
+            if isinstance(value, (dict, list)):
+                decoded_as = "plain JSON"
+        except ValueError:
+            pass
+        if decoded_as is None:
+            try:
+                value = json.loads(
+                    decrypt_response_with_secret(self._app_secret, result)
+                )
+                if isinstance(value, (dict, list)):
+                    decoded_as = "gm=1 encoding"
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Describe the reply without logging its content.
+        if all(c in "0123456789abcdefABCDEF" for c in result):
+            charset = "hex"
+        elif all(c.isalnum() or c in "+/=-_." for c in result):
+            charset = "base64"
+        else:
+            charset = "other"
+        shape = f"{len(result)} chars, {result.count('.')} dots, {charset}"
+
+        logged = self.__dict__.setdefault("_uac_result_shapes_logged", set())
+        if path not in logged:
+            logged.add(path)
+            _LOGGER.warning(
+                "Reply from %s%s is not a JWE (%s; %s) — %s",
+                host, path, jwe_error, shape,
+                f"read as {decoded_as}" if decoded_as else "could not be decoded",
+            )
+        if decoded_as is not None:
+            return value
+        raise EmaldoUndecodableReply(
+            f"Undecodable reply from {host}{path}: {jwe_error} ({shape})"
+        )
+
+    def _e2e_api_request(self, what: str, path: str, json_data: dict) -> dict:
+        """`api_request` for the E2E login steps.
+
+        An undecodable reply is reported as an E2E error, which is what the
+        realtime and schedule code already handles for a failed E2E login.
+        """
+        try:
+            return self.api_request(path, json_data=json_data)
+        except EmaldoUndecodableReply as exc:
+            raise EmaldoE2EError(f"{what} failed: {exc}") from exc
 
     def api_request(
         self,
@@ -266,6 +587,13 @@ class EmaldoClient:
         """
         base, host = self._get_base_url(path)
         url = f"{base}{path}{self._app_id}"
+
+        if (
+            need_token
+            and self._session.get("auth_mode") == "uac"
+            and not self._force_legacy()
+        ):
+            return self._uac_api_request(url, host, path, json_data)
 
         form_data: dict[str, str] = {}
 
@@ -394,43 +722,166 @@ class EmaldoClient:
     # Authentication
     # ------------------------------------------------------------------
 
-    def login(self, identifier: str, password: str, *, use_phone: bool = False) -> dict:
+    def _store_uac_tokens(
+        self, data: dict, *, identifier: str | None = None, use_phone: bool = False
+    ) -> None:
+        """Store a UAC token pair (rotating refresh token) and persist it."""
+        try:
+            ttl = int(data.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            ttl = 3600
+        session = dict(self._session)
+        session.update(
+            {
+                "auth_mode": "uac",
+                "uac_access_token": data.get("access_token", ""),
+                "uac_refresh_token": data.get("refresh_token", ""),
+                # Refresh a minute early so a request never starts expired.
+                "uac_expires_at": time.time() + max(ttl - 60, 60),
+                "login_time": time.time(),
+            }
+        )
+        session.pop("token", None)
+        if identifier is not None:
+            session["email"] = "" if use_phone else identifier
+            session["phone"] = identifier if use_phone else ""
+        user = data.get("user")
+        if isinstance(user, dict):
+            for key in ("user_id", "nickname", "avatar", "uid"):
+                if key in user:
+                    session[key] = user[key]
+        self._session = session
+        self._notify_session_change()
+
+    def _uac_refresh(self, *, force: bool = False) -> dict:
+        """Return live UAC token data, refreshing (and persisting) if needed."""
+        with self._uac_lock:
+            refresh_token = self._session.get("uac_refresh_token")
+            if not refresh_token:
+                raise EmaldoAuthError("No UAC refresh token; log in again.")
+            access = self._session.get("uac_access_token")
+            expires_at = self._session.get("uac_expires_at") or 0
+            remaining = expires_at - time.time()
+            if not force and access and remaining > 30:
+                return {
+                    "access_token": access,
+                    "refresh_token": refresh_token,
+                    "expires_in": int(remaining) + 60,
+                }
+            try:
+                data = _uac.refresh(self._http, refresh_token)
+            except _uac.UacError as err:
+                # Refresh token no longer accepted: drop the pair so the next
+                # login() falls back to password/UAC login.
+                for key in ("uac_refresh_token", "uac_access_token", "uac_expires_at"):
+                    self._session.pop(key, None)
+                self._notify_session_change()
+                raise EmaldoAuthError(f"UAC refresh failed: {err}") from err
+            except requests.exceptions.RequestException as exc:
+                raise EmaldoConnectionError(
+                    f"UAC refresh connection failed: {_short_error(exc)}"
+                ) from exc
+            self._store_uac_tokens(data)
+            return data
+
+    def login(
+        self,
+        identifier: str,
+        password: str,
+        *,
+        use_phone: bool = False,
+        turnstile_response: str | None = None,
+    ) -> dict:
         """Log in with email (or phone) and password.
 
-        Args:
-            identifier: Email address or phone number.
-            password: Account password.
-            use_phone: Treat *identifier* as phone number instead of email.
-
-        Returns:
-            Session data dict (user_id, token, etc.).
-
-        Raises:
-            EmaldoAuthError: Login failed.
+        Order: stored UAC refresh token → UAC ``login-protected`` (app
+        3.0.1, preferred; legacy API is being retired, #95) → legacy
+        ``/user/login/`` fallback while the vendor still serves it.
         """
-        json_data: dict[str, Any] = {"password": password}
-        if use_phone:
-            json_data["phone"] = identifier
+        force_legacy = self._force_legacy()
+
+        # 1. Headless UAC renewal from a persisted refresh token.
+        if self._session.get("uac_refresh_token") and not force_legacy:
+            try:
+                return self._uac_refresh()
+            except EmaldoAuthError as err:
+                _LOGGER.info(
+                    "Stored UAC refresh token rejected (%s); trying password login",
+                    err,
+                )
+
+        # 2. UAC password login (app 3.0.1+). Preferred: the legacy API is
+        #    being retired (#95); legacy /user/login/ stays as a fallback
+        #    while it still answers. EMALDO_FORCE_LEGACY=1 skips UAC.
+        uac_error: Exception | None = None
+        try:
+            if force_legacy:
+                raise _uac.UacError("UAC login skipped (EMALDO_FORCE_LEGACY)")
+            data = _uac.login_protected(
+                self._http,
+                identifier,
+                password,
+                turnstile_response=turnstile_response,
+            )
+        except _uac.UacError as err:
+            uac_error = err
+            _LOGGER.info("UAC login failed (%s); trying legacy login", err)
+        except requests.exceptions.RequestException as exc:
+            uac_error = exc
+            _LOGGER.info(
+                "UAC login connection failed (%s); trying legacy login",
+                _short_error(exc),
+            )
         else:
-            json_data["email"] = identifier
+            self._store_uac_tokens(
+                data, identifier=identifier, use_phone=use_phone
+            )
+            _LOGGER.info("UAC login succeeded; using gm=6/JWE resource calls")
+            return data
 
-        result = self.api_request("/user/login/", json_data=json_data, need_token=False)
-        session_data = result.get("Result", {})
-        if not isinstance(session_data, dict) or "token" not in session_data:
-            raise EmaldoAuthError(f"Login failed: {result}")
+        # 3. Legacy /user/login/ fallback while the vendor still serves it.
+        legacy_error: Exception | None = None
+        try:
+            json_data: dict[str, Any] = {"password": password}
+            if use_phone:
+                json_data["phone"] = identifier
+            else:
+                json_data["email"] = identifier
 
-        self._session = {
-            "token": session_data["token"],
-            "user_id": session_data.get("user_id", ""),
-            "email": identifier if not use_phone else "",
-            "phone": identifier if use_phone else "",
-            "login_time": time.time(),
-        }
-        for key in ("nickname", "avatar", "uid"):
-            if key in session_data:
-                self._session[key] = session_data[key]
+            result = self.api_request(
+                "/user/login/", json_data=json_data, need_token=False
+            )
+            session_data = result.get("Result", {})
+            if not isinstance(session_data, dict) or "token" not in session_data:
+                raise EmaldoAuthError(f"Login failed: {result}")
 
-        return session_data
+            self._session = {
+                "token": session_data["token"],
+                "user_id": session_data.get("user_id", ""),
+                "email": identifier if not use_phone else "",
+                "phone": identifier if use_phone else "",
+                "login_time": time.time(),
+            }
+            for key in ("nickname", "avatar", "uid"):
+                if key in session_data:
+                    self._session[key] = session_data[key]
+            _LOGGER.info("Legacy login succeeded")
+            return session_data
+        except (
+            EmaldoAuthError,
+            EmaldoAPIError,
+            EmaldoConnectionError,
+            requests.exceptions.HTTPError,
+            ValueError,
+        ) as err:
+            legacy_error = err
+
+        detail = str(uac_error)
+        if "captcha" in detail.lower() or "turnstile" in detail.lower():
+            detail += " — UAC requires a Cloudflare Turnstile token"
+        raise EmaldoAuthError(
+            f"Login failed. UAC login: {detail}. Legacy login: {legacy_error}"
+        )
 
     # ------------------------------------------------------------------
     # Homes & devices
@@ -555,7 +1006,9 @@ class EmaldoClient:
     # Battery data
     # ------------------------------------------------------------------
 
-    def get_battery(self, home_id: str, device_id: str, model: str) -> dict:
+    def get_battery(
+        self, home_id: str, device_id: str, model: str, *, master: bool = False
+    ) -> dict:
         """Get battery overview (SoC, capacity, sensor, dual power).
 
         Returns a dict with keys: ``sensor``, ``power_level``, ``battery``, ``dual_power``.
@@ -564,11 +1017,11 @@ class EmaldoClient:
 
         r_sensor = self.api_request("/bmt/stats/b-sensor/", json_data=dict(base))
         r_level = self.api_request(
-            "/bmt/stats/battery/power-level/day/",
+            _stats_path("/bmt/stats/battery/power-level/day/", master),
             json_data={**base, "offset": 0},
         )
         r_bat = self.api_request(
-            "/bmt/stats/battery-v2/day/",
+            _stats_path("/bmt/stats/battery-v2/day/", master),
             json_data={**base, "offset": 0},
         )
         try:
@@ -588,7 +1041,13 @@ class EmaldoClient:
         }
 
     def get_usage(
-        self, home_id: str, device_id: str, model: str, offset: int = 0
+        self,
+        home_id: str,
+        device_id: str,
+        model: str,
+        offset: int = 0,
+        *,
+        master: bool = False,
     ) -> dict:
         """Get comprehensive daily usage data.
 
@@ -600,15 +1059,25 @@ class EmaldoClient:
         """
         base = {"home_id": home_id, "id": device_id, "model": model, "offset": offset}
 
-        r_usage = self.api_request("/bmt/stats/load/usage-v2/day/", json_data=dict(base))
-        r_bat = self.api_request("/bmt/stats/battery-v2/day/", json_data=dict(base))
-        r_solar = self.api_request("/bmt/stats/mppt-v2/day/", json_data=dict(base))
+        r_usage = self.api_request(
+            _stats_path("/bmt/stats/load/usage-v2/day/", master),
+            json_data=dict(base),
+        )
+        r_bat = self.api_request(
+            _stats_path("/bmt/stats/battery-v2/day/", master),
+            json_data=dict(base),
+        )
+        r_solar = self.api_request(
+            _stats_path("/bmt/stats/mppt-v2/day/", master),
+            json_data=dict(base),
+        )
         r_grid = self.api_request(
-            "/bmt/stats/grid/day/",
+            _stats_path("/bmt/stats/grid/day/", master),
             json_data={**base, "get_real": True, "query_interval": 5},
         )
         r_level = self.api_request(
-            "/bmt/stats/battery/power-level/day/", json_data=dict(base)
+            _stats_path("/bmt/stats/battery/power-level/day/", master),
+            json_data=dict(base),
         )
 
         return {
@@ -620,7 +1089,13 @@ class EmaldoClient:
         }
 
     def get_revenue(
-        self, home_id: str, device_id: str, model: str, offset: int = 0
+        self,
+        home_id: str,
+        device_id: str,
+        model: str,
+        offset: int = 0,
+        *,
+        master: bool = False,
     ) -> dict:
         """Get daily revenue data.
 
@@ -634,7 +1109,9 @@ class EmaldoClient:
             "model": model,
             "offset": offset,
         }
-        result = self.api_request("/bmt/stats/revenue-v2/day/", json_data=json_data)
+        result = self.api_request(
+            _stats_path("/bmt/stats/revenue-v2/day/", master), json_data=json_data
+        )
         return result.get("Result") or {}
 
     def get_fcr(self, home_id: str) -> dict:
@@ -667,17 +1144,25 @@ class EmaldoClient:
         )
         return result.get("Result") or {}
 
-    def get_power(self, home_id: str, device_id: str, model: str) -> dict:
+    def get_power(
+        self, home_id: str, device_id: str, model: str, *, master: bool = False
+    ) -> dict:
         """Get current realtime power readings.
 
         Returns a dict with keys: ``usage``, ``battery``, ``grid``, ``dual_power``.
         """
         base = {"home_id": home_id, "id": device_id, "model": model, "offset": 0}
 
-        r_usage = self.api_request("/bmt/stats/load/usage-v2/day/", json_data=dict(base))
-        r_bat = self.api_request("/bmt/stats/battery-v2/day/", json_data=dict(base))
+        r_usage = self.api_request(
+            _stats_path("/bmt/stats/load/usage-v2/day/", master),
+            json_data=dict(base),
+        )
+        r_bat = self.api_request(
+            _stats_path("/bmt/stats/battery-v2/day/", master),
+            json_data=dict(base),
+        )
         r_grid = self.api_request(
-            "/bmt/stats/grid/day/",
+            _stats_path("/bmt/stats/grid/day/", master),
             json_data={**base, "get_real": True, "query_interval": 5},
         )
         try:
@@ -695,6 +1180,152 @@ class EmaldoClient:
             "grid": r_grid.get("Result") or {},
             "dual_power": dual_power,
         }
+
+    def get_master_bmt(self, home_id: str) -> dict | None:
+        """Return the master BMT of a home, or *None* when unavailable.
+
+        Identifies which unit is the master of a multi-unit ("parallel")
+        installation. Cached per home for :data:`MASTER_BMT_CACHE_TTL` seconds,
+        because the client instance is shared by every device of a home and
+        each device polls independently.
+
+        Args:
+            home_id: Home whose master unit to look up.
+
+        Returns:
+            Dict with keys ``id``, ``model``, ``name``, ``group_id``,
+            ``bmt_models`` (list of str) and ``unit_count`` (int, the length
+            of ``bmt_models``), or *None* when the endpoint is unreachable or
+            returns no master.
+        """
+        now = time.monotonic()
+        cached = self._master_bmt_cache.get(home_id)
+        if cached is not None and now < cached[0]:
+            _, cached_payload, status = cached
+            self._master_bmt_status[home_id] = status
+            self._master_bmt_error[home_id] = None
+            return dict(cached_payload) if cached_payload is not None else None
+
+        try:
+            resp = self.api_request(
+                "/bmt/get-master-bmt/",
+                json_data={"home_id": home_id},
+            )
+            result = resp.get("Result") or {}
+            master = result.get("master") or {}
+            if not master.get("id"):
+                # Backend answered, but this home has no master unit.
+                self._master_bmt_status[home_id] = "no_master"
+                self._master_bmt_error[home_id] = None
+                self._master_bmt_cache[home_id] = (
+                    now + MASTER_BMT_CACHE_TTL,
+                    None,
+                    "no_master",
+                )
+                _LOGGER.debug(
+                    "No master BMT for home %s: backend reported no master",
+                    home_id,
+                )
+                return None
+            bmt_models = list(result.get("bmt_models") or [])
+            payload = {
+                "id": master.get("id"),
+                "model": master.get("model"),
+                "name": master.get("name"),
+                "group_id": master.get("group_id"),
+                "bmt_models": bmt_models,
+                "unit_count": len(bmt_models),
+            }
+        except Exception as err:  # noqa: BLE001 - best-effort lookup
+            if _is_no_master_error(err):
+                # Backend answered "this home has no master unit" with a
+                # domain error. That is a valid answer, not a failure.
+                self._master_bmt_status[home_id] = "no_master"
+                self._master_bmt_error[home_id] = None
+                self._master_bmt_cache[home_id] = (
+                    now + MASTER_BMT_CACHE_TTL,
+                    None,
+                    "no_master",
+                )
+                _LOGGER.debug(
+                    "No master BMT for home %s: backend reported no master (%s)",
+                    home_id,
+                    err,
+                )
+                return None
+            self._master_bmt_status[home_id] = "failed"
+            self._master_bmt_error[home_id] = str(err)
+            _LOGGER.warning(
+                "Master BMT lookup failed for home %s: %s", home_id, err
+            )
+            return None
+
+        self._master_bmt_status[home_id] = "ok"
+        self._master_bmt_error[home_id] = None
+        self._master_bmt_cache[home_id] = (now + MASTER_BMT_CACHE_TTL, payload, "ok")
+        return dict(payload)
+
+    def master_bmt_status(self, home_id: str) -> str:
+        """Return the outcome of the last master-BMT lookup for a home.
+
+        One of ``"pending"`` (not looked up yet), ``"ok"`` (the backend
+        reported a master unit), ``"no_master"`` (the backend answered that
+        this home has no master unit) or ``"failed"`` (the lookup could not
+        be completed).
+        """
+        return self._master_bmt_status.get(home_id, "pending")
+
+    def master_bmt_error(self, home_id: str) -> str | None:
+        """Return the failure text of the last master-BMT lookup, or None.
+
+        Only populated when :meth:`master_bmt_status` reports ``"failed"``.
+        """
+        return self._master_bmt_error.get(home_id)
+
+    def get_is_home_dual_power_open(
+        self, home_id: str, device_id: str
+    ) -> bool | None:
+        """Return the home-level dual-power state, or *None* when unavailable.
+
+        Asks whether the home's combined household+solar ("dual power")
+        measurement channel is open. This is the multi-unit counterpart of
+        the per-device ``/bmt/is-dual-power-open/`` probe and uses the ``id``
+        request field (not ``bmt_id``).
+
+        Cached per home for :data:`HOME_DUAL_POWER_CACHE_TTL` seconds.
+
+        Args:
+            home_id: Home to probe.
+            device_id: Device the probe is made on behalf of.
+
+        Returns:
+            *True* / *False* from the endpoint's ``is_open`` flag, or *None*
+            when the endpoint is unreachable or does not report a value.
+        """
+        now = time.monotonic()
+        cached = self._home_dual_power_cache.get(home_id)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+
+        try:
+            resp = self.api_request(
+                "/bmt/is-home-dual-power-open/",
+                json_data={"home_id": home_id, "id": device_id},
+            )
+            result = resp.get("Result") or {}
+            value = result.get("is_open")
+        except Exception as err:  # noqa: BLE001 - best-effort probe
+            _LOGGER.debug("Home dual-power probe failed for home %s: %s", home_id, err)
+            return None
+
+        if not isinstance(value, bool):
+            return None
+
+        self._home_dual_power_cache[home_id] = (
+            now + HOME_DUAL_POWER_CACHE_TTL,
+            value,
+        )
+        return value
 
     def get_solar(
         self, home_id: str, device_id: str, model: str, offset: int = 0
@@ -842,8 +1473,8 @@ class EmaldoClient:
                         )
                         return dict(cached[0])
 
-            home_result = self.api_request(
-                "/home/e2e-login/", json_data={"home_id": home_id}
+            home_result = self._e2e_api_request(
+                "Home e2e-login", "/home/e2e-login/", {"home_id": home_id}
             )
             home_data = home_result.get("Result", {})
             if not isinstance(home_data, dict) or "end_id" not in home_data \
@@ -925,9 +1556,10 @@ class EmaldoClient:
         home_data = self._get_home_e2e(home_id, force_refresh=force_home_refresh)
 
         # Step 2: Device E2E login
-        dev_result = self.api_request(
+        dev_result = self._e2e_api_request(
+            "Device e2e-user-login",
             "/bmt/e2e-user-login/",
-            json_data={
+            {
                 "home_id": home_id,
                 "models": [model],
                 "page_size": 0,
@@ -941,9 +1573,10 @@ class EmaldoClient:
         device_e2e = dev_data["e2es"][0]
 
         # Step 3: Get battery end_id
-        search_result = self.api_request(
+        search_result = self._e2e_api_request(
+            "search-bmt",
             "/bmt/search-bmt/",
-            json_data={
+            {
                 "home_id": home_id,
                 "ids": [{"id": device_id, "model": model}],
             },
@@ -1147,7 +1780,11 @@ class EmaldoClient:
                     and entry is not None
                     and not self._may_rotate_device(home_id, now)
                 ):
-                    _LOGGER.warning(
+                    # Defensive tripwire only — the storm self-heals and the
+                    # hold re-fires on every re-entrant forced refresh, so it
+                    # is noise in HA's error-log panel. Keep it at DEBUG so a
+                    # genuine storm is still visible with debug logging on.
+                    _LOGGER.debug(
                         "Forced E2E refresh held for %s (%.0f s rotation "
                         "interval) — reusing cached credentials",
                         home_id,

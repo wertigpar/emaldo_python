@@ -17,6 +17,16 @@
 - Request fields sent as `encrypt_field(json_string)` → RC4 → hex string
 - See `emaldo/crypto.py`
 
+Since app 3.0.1 there is a second scheme, used after a UAC (OAuth2) login
+(`emaldo/uac.py`, service `uac.emaldo.com`, `/api/v1/auth/*`):
+
+- Requests carry `gm=6` and a bearer access token; the body is a **JWE**
+  (RSA-OAEP-256 + A128CBC-HS256) under the app's public resource key
+- Each request includes a fresh response key; the reply's `Result` is a
+  compact JWE (`dir` + A128CBC-HS256) under that key
+- Access tokens are short-lived; the refresh token rotates on every renewal
+- See `emaldo/jwe.py` and `EmaldoClient._uac_api_request`
+
 ### 2.2 E2E UDP
 
 - **AES-256-CBC** with **PKCS#7** padding

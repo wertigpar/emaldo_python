@@ -43,7 +43,11 @@ def _make_client(args, *, session: dict | None = None) -> EmaldoClient:
     """Create a client, passing --app-version if provided."""
     from emaldo.const import get_default_app_version
     app_version = getattr(args, "app_version", None) or get_default_app_version()
-    return EmaldoClient(session=session, app_version=app_version)
+    return EmaldoClient(
+        session=session,
+        app_version=app_version,
+        on_session_change=_write_session,
+    )
 
 
 def load_client(args=None) -> EmaldoClient:
@@ -54,13 +58,23 @@ def load_client(args=None) -> EmaldoClient:
             session = json.load(f)
     if args is not None:
         return _make_client(args, session=session)
-    return EmaldoClient(session=session)
+    return EmaldoClient(session=session, on_session_change=_write_session)
+
+
+def _write_session(session: dict) -> None:
+    """Write a session dict to disk.
+
+    Also the client's ``on_session_change`` callback: a UAC login rotates its
+    refresh token on every renewal, so the new token must reach the session
+    file at once or the next command could not authenticate.
+    """
+    with open(SESSION_FILE, "w") as f:
+        json.dump(session, f, indent=2)
 
 
 def save_session(client: EmaldoClient) -> None:
     """Persist the client session to disk."""
-    with open(SESSION_FILE, "w") as f:
-        json.dump(client.export_session(), f, indent=2)
+    _write_session(client.export_session())
 
 
 # ── Auto-discovery helpers ───────────────────────────────────────────────
@@ -73,6 +87,8 @@ def get_home_id(args, client: EmaldoClient) -> str:
     home_id = session.get("home_id", "")
     if not home_id:
         home_id, home_name = client.find_home()
+        # Re-read: the request may have renewed (rotated) the login tokens.
+        session = client.export_session()
         session["home_id"] = home_id
         client.import_session(session)
         save_session(client)
@@ -92,6 +108,8 @@ def get_device_id(args, client: EmaldoClient, home_id: str) -> tuple[str, str]:
     model = session.get("model", "")
     if not device_id:
         device_id, model, name = client.find_device(home_id)
+        # Re-read: the request may have renewed (rotated) the login tokens.
+        session = client.export_session()
         session["device_id"] = device_id
         session["model"] = model
         client.import_session(session)
@@ -109,13 +127,19 @@ def cmd_login(args):
         print("Error: --email or --phone required", file=sys.stderr)
         sys.exit(1)
     try:
-        data = client.login(identifier, args.password, use_phone=bool(args.phone))
+        client.login(identifier, args.password, use_phone=bool(args.phone))
         save_session(client)
-        print(f"Login successful!")
-        print(f"  User ID: {data.get('user_id', '')}")
-        print(f"  UID:     {data.get('uid', '')}")
-        print(f"  Email:   {data.get('email', '')}")
-        print(f"  Token:   {data.get('token', '')[:20]}...")
+        # The reply differs between the UAC and the legacy login, so report
+        # from the session, which both fill the same way.
+        session = client.export_session()
+        uac = session.get("auth_mode") == "uac"
+        print("Login successful!")
+        print(f"  Method:  {'UAC (OAuth2)' if uac else 'legacy'}")
+        print(f"  User ID: {session.get('user_id', '')}")
+        print(f"  UID:     {session.get('uid', '')}")
+        print(f"  Email:   {session.get('email', '')}")
+        if not uac:
+            print(f"  Token:   {session.get('token', '')[:20]}...")
     except EmaldoAuthError as e:
         print(f"Login failed: {e}", file=sys.stderr)
         sys.exit(1)

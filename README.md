@@ -52,7 +52,7 @@ pip install -e .
 ### Dependencies
 
 - `requests` — HTTP API communication
-- `pycryptodome` — AES and RC4 encryption
+- `pycryptodome` — AES, RC4 and the RSA/JWE encryption of the UAC login
 - `cramjam` — Snappy decompression
 
 ## Setup
@@ -322,6 +322,22 @@ with open("session.json") as f:
 client = EmaldoClient(session=session)
 ```
 
+**Login methods and rotating tokens:**
+
+- `login()` first tries the UAC (OAuth2) login the Emaldo app uses since 3.0.1 and falls back to the legacy login while the vendor still serves it. Set the environment variable `EMALDO_FORCE_LEGACY=1` to use the legacy login only.
+- A UAC session renews itself, and every renewal replaces the refresh token. A session you saved earlier then no longer works. Pass `on_session_change` to be handed the new session each time it changes:
+
+```python
+def save(session: dict) -> None:
+  with open("session.json", "w") as f:
+    json.dump(session, f)
+
+client = EmaldoClient(session=session, on_session_change=save)
+```
+
+- The CLI does this for you.
+- If the UAC service asks for a captcha, a headless password login is not possible; the error message says so. The legacy fallback is then the only way in.
+
 **CLI session file location:**
 
 - When using the CLI, session state is saved to `.emaldo_session.json` in the same directory as the installed `cli.py` file. For installed packages, this is typically inside your Python environment's `site-packages/emaldo/` directory. For source usage, it's in your local `emaldo/` folder.
@@ -400,6 +416,7 @@ The 7 standard override actions map to slot values using the configured markers 
 |-----------|------|
 | `EmaldoAuthError` | Login failed or session expired |
 | `EmaldoAPIError` | API returned an error status |
+| `EmaldoUndecodableReply` | The server answered but the reply could not be decoded (subclass of `EmaldoAPIError`) |
 | `EmaldoE2EError` | E2E/UDP protocol failure |
 
 ## CLI Commands

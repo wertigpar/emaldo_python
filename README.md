@@ -346,6 +346,7 @@ client = EmaldoClient(session=session, on_session_change=save)
 ```
 
 - The CLI does this for you.
+- If a server answers the new request format in the old encoding, the client remembers that in the session (`uac_unsupported`) and raises `EmaldoAuthError`; the next `login()` then uses the legacy login. With the CLI, run `emaldo login` again.
 - If the UAC service asks for a captcha, a headless password login is not possible; the error message says so. The legacy fallback is then the only way in.
 
 **CLI session file location:**
